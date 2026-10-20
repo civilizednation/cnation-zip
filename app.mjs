@@ -1,6 +1,6 @@
 import {cleanName,MAX_BYTES} from './zip-core.mjs';
 const $=id=>document.getElementById(id);const icon=name=>`<svg aria-hidden="true"><use href="#${name}"/></svg>`;
-let action='split',mode='size',files=[],results=[],worker=null,busy=false,urls=[],lastSize=10,lastCount=2,wake=null,sharing=false;
+let action='split',mode='size',files=[],results=[],worker=null,busy=false,urls=[],lastSize=10,lastCount=2,wake=null,sharing=false,locked=false;
 const fmt=n=>n<1000?`${n} B`:n<1000000?`${(n/1000).toFixed(1)} KB`:`${(n/1000000).toFixed(2)} MB`;
 function message(s){$('message').textContent=s;$('message').hidden=!s;}
 function renderFiles(){
@@ -23,6 +23,7 @@ function setMode(next){if(mode==='size')lastSize=Number($('splitValue').value)||
 $('sizeMode').onclick=()=>setMode('size');$('countMode').onclick=()=>setMode('count');
 function updatePreset(){document.querySelectorAll('[data-value]').forEach(b=>b.classList.toggle('active',Number(b.dataset.value)===Number($('splitValue').value)));}
 document.querySelectorAll('[data-value]').forEach(b=>b.onclick=()=>{$('splitValue').value=b.dataset.value;updatePreset();});$('splitValue').oninput=updatePreset;
+document.querySelectorAll('[data-reveal]').forEach(b=>b.onclick=()=>{const input=$(b.dataset.reveal),show=input.type==='password';input.type=show?'text':'password';b.setAttribute('aria-pressed',show);b.textContent=show?'숨기기':'보기';b.setAttribute('aria-label',show?'암호 숨기기':'암호 보이기');});
 $('archiveName').oninput=()=>{const n=cleanName($('archiveName').value);$('nameExample').textContent=`${n}.z01, ${n}.z02 … 마지막은 ${n}.zip`;$('previewName').textContent=n+'.z01';$('previewName2').textContent=n+'.zip';};
 function setBusy(value){busy=value;document.querySelectorAll('.workspace button,.workspace input,.tabs button').forEach(e=>e.disabled=value);$('progressPanel').hidden=!value;renderFiles();}
 async function releaseWake(){if(wake){try{await wake.release();}catch{}wake=null;}}
@@ -32,12 +33,15 @@ $('run').onclick=()=>{
  message('');if(busy||!files.length)return;
  const value=Number($('splitValue').value);if(action==='split'&&(!Number.isFinite(value)||value<(mode==='size'?.07:1)||value>(mode==='size'?512:200)||(mode==='count'&&!Number.isInteger(value)))){message(mode==='size'?'용량은 0.07~512 MB 사이로 입력해 주세요.':'개수는 1~200 사이의 정수로 입력해 주세요.');return;}
  clearResults();setBusy(true);$('progress').value=0;$('progressText').textContent=action==='split'?'압축 준비 중…':'조각 확인 중…';
- try{worker=new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});worker.onmessage=({data})=>{if(data.type==='progress'){$('progress').value=data.value;$('progressText').textContent=data.text;}else if(data.type==='error'){end();message(data.message);}else if(data.type==='done'){results=data.results;end();renderResults(data.compression);}};worker.onerror=()=>{end();message('작업을 완료하지 못했습니다. Safari를 업데이트하거나 더 적은 파일로 다시 시도해 주세요.');};worker.postMessage({action,mode,value,name:$('archiveName').value,files,paths:files.map(f=>f.webkitRelativePath||f.name)});if(navigator.wakeLock)navigator.wakeLock.request('screen').then(w=>{if(busy)wake=w;else w.release();}).catch(()=>{});}catch{end();message('이 브라우저에서 작업을 시작하지 못했습니다. 최신 Safari에서 열어 주세요.');}
+ try{worker=new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});worker.onmessage=({data})=>{if(data.type==='progress'){$('progress').value=data.value;$('progressText').textContent=data.text;}else if(data.type==='error'){end();message(data.message);}else if(data.type==='done'){results=data.results;end();renderResults(data.compression);}};worker.onerror=()=>{end();message('작업을 완료하지 못했습니다. Safari를 업데이트하거나 더 적은 파일로 다시 시도해 주세요.');};const password=(action==='split'?$('archivePassword'):$('restorePassword')).value;locked=action==='split'&&!!password;worker.postMessage({action,mode,value,password,name:$('archiveName').value,files,paths:files.map(f=>f.webkitRelativePath||f.name)});if(navigator.wakeLock)navigator.wakeLock.request('screen').then(w=>{if(busy)wake=w;else w.release();}).catch(()=>{});}catch{end();message('이 브라우저에서 작업을 시작하지 못했습니다. 최신 Safari에서 열어 주세요.');}
 };
 function shareSupported(fs){try{return navigator.canShare?.({files:fs})&&!!navigator.share;}catch{return false;}}
 async function share(fs){if(sharing)return;sharing=true;try{await navigator.share({files:fs});message('공유 메뉴를 닫았습니다. 선택한 위치에 파일이 저장되었는지 확인해 주세요.');}catch(e){if(e.name!=='AbortError')message('공유 메뉴를 열지 못했습니다. 아래 ‘다운로드’를 눌러 저장해 주세요.');}finally{sharing=false;}}
-function renderResults(compression){$('resultsPanel').hidden=false;$('resultCount').textContent=results.length+'개 · '+fmt(results.reduce((n,r)=>n+r.blob.size,0));$('resultNote').textContent=results.length>1?'표준 분할 ZIP입니다. 모든 조각을 같은 폴더에 저장한 뒤, 분할 ZIP 지원 압축 앱에서 마지막 .zip을 여세요. 이 앱의 ‘다시 합치기’도 사용할 수 있습니다.':'일반 ZIP 파일입니다. 아이폰 파일 앱에서 바로 열 수 있어요.';
+function renderResults(compression){$('resultsPanel').hidden=false;$('resultCount').textContent=results.length+'개 · '+fmt(results.reduce((n,r)=>n+r.blob.size,0));
+ const encrypted=locked||results.some(r=>r.encrypted);
+ $('resultNote').textContent=results.length>1?'표준 분할 ZIP입니다. 모든 조각을 같은 폴더에 저장한 뒤, 분할 ZIP 지원 압축 앱에서 마지막 .zip을 여세요. 이 앱의 ‘다시 합치기’도 사용할 수 있습니다.':encrypted?'암호가 걸린 ZIP 하나로 합쳤습니다.':'일반 ZIP 파일입니다. 아이폰 파일 앱에서 바로 열 수 있어요.';
  if(compression===false)$('resultNote').textContent+=' 이 브라우저에서는 용량 압축 없이 ZIP으로 묶었습니다.';
+ if(encrypted)$('resultNote').textContent+=' AES-256 암호가 걸려 있어 푸는 쪽에서 같은 암호가 필요합니다. 아이폰 기본 파일 앱은 암호가 걸린 ZIP을 열지 못하니 AES를 지원하는 압축 앱을 사용해 주세요.';
  $('resultList').replaceChildren();const shareFiles=results.map(r=>new File([r.blob],r.name,{type:r.blob.type||'application/octet-stream'}));const canShareAll=shareSupported(shareFiles);$('saveAll').hidden=!canShareAll;$('saveAll').onclick=()=>share(shareFiles);
  results.forEach((r,i)=>{const url=URL.createObjectURL(r.blob);urls.push(url);const li=document.createElement('li');li.className='result-row';li.innerHTML='<span class="tiny-zip">ZIP</span><div class="file-detail"><b></b><small></small></div><div class="result-actions"><button type="button">파일에 저장</button><a class="download-link">다운로드</a></div>';li.querySelector('b').textContent=r.name;li.querySelector('small').textContent=fmt(r.blob.size);const btn=li.querySelector('button');btn.hidden=!shareSupported([shareFiles[i]]);btn.onclick=()=>share([shareFiles[i]]);const a=li.querySelector('a');a.href=url;a.download=r.name;$('resultList').append(li);});
  $('resultsPanel').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});

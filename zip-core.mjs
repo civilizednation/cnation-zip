@@ -1,3 +1,4 @@
+import {encryptor,extraField,OVERHEAD} from './aes-zip.mjs';
 export const MAX_BYTES = 512 * 1000 * 1000;
 export const MAX_PARTS = 200;
 const encoder = new TextEncoder();
@@ -8,18 +9,27 @@ function block(n) {const a=new Uint8Array(n);return [a,new DataView(a.buffer)];}
 export function cleanName(s) {return (s||'archive').normalize('NFC').replace(/\.zip$/i,'').replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').replace(/^\.+/,'').trim().slice(0,80)||'archive';}
 function cleanPath(s) {return s.replaceAll('\\','/').split('/').filter(x=>x && x!=='.' && x!=='..').join('/')||'file';}
 function stamp(ms) {const d=new Date(ms||Date.now());const y=Math.max(1980,Math.min(2107,d.getFullYear()));return [d.getHours()<<11|d.getMinutes()<<5|d.getSeconds()>>1,(y-1980)<<9|(d.getMonth()+1)<<5|d.getDate()];}
-function entryHeaders(name,size,compressed,crc,method,offset,modified) {
+const NO_EXTRA=new Uint8Array(0);
+function entryHeaders(name,size,compressed,crc,method,offset,modified,extra=NO_EXTRA,flags=0x800) {
  const n=encoder.encode(name);if(n.length>65535)throw Error('파일 경로가 너무 깁니다.');
- const [time,date]=stamp(modified);const [l,v]=block(30+n.length);
- v.setUint32(0,0x04034b50,true);v.setUint16(4,20,true);v.setUint16(6,0x800,true);v.setUint16(8,method,true);v.setUint16(10,time,true);v.setUint16(12,date,true);v.setUint32(14,crc,true);v.setUint32(18,compressed,true);v.setUint32(22,size,true);v.setUint16(26,n.length,true);l.set(n,30);
- const [c,w]=block(46+n.length);w.setUint32(0,0x02014b50,true);w.setUint16(4,20,true);w.setUint16(6,20,true);c.set(l.subarray(6,28),8);w.setUint32(42,offset,true);c.set(n,46);
+ const [time,date]=stamp(modified);const [l,v]=block(30+n.length+extra.length);
+ v.setUint32(0,0x04034b50,true);v.setUint16(4,20,true);v.setUint16(6,flags,true);v.setUint16(8,method,true);v.setUint16(10,time,true);v.setUint16(12,date,true);v.setUint32(14,crc,true);v.setUint32(18,compressed,true);v.setUint32(22,size,true);v.setUint16(26,n.length,true);v.setUint16(28,extra.length,true);l.set(n,30);l.set(extra,30+n.length);
+ const [c,w]=block(46+n.length+extra.length);w.setUint32(0,0x02014b50,true);w.setUint16(4,20,true);w.setUint16(6,20,true);c.set(l.subarray(6,28),8);w.setUint16(30,extra.length,true);w.setUint32(42,offset,true);c.set(n,46);c.set(extra,46+n.length);
  return [l,c];
 }
+// WinZip AE-2: the entry carries method 99 and a real CRC of 0, the authentication code
+// replaces it. The payload becomes salt + password check + ciphertext + authentication code.
+async function encrypt(data,password) {
+ const e=await encryptor(password),chunks=[e.header],reader=data.stream().getReader();
+ try{while(true){const {value,done}=await reader.read();if(done)break;chunks.push(e.encrypt(value));}}finally{reader.releaseLock();}
+ chunks.push(e.mac());
+ return new Blob(chunks);
+}
 function finish(parts,central,offset,count) {const cd=new Blob(central);const [end,v]=block(22);v.setUint32(0,0x06054b50,true);v.setUint16(8,count,true);v.setUint16(10,count,true);v.setUint32(12,cd.size,true);v.setUint32(16,offset,true);return new Blob([...parts,cd,end],{type:'application/zip'});}
-export async function archive(files, progress=()=>{}, relativePaths=[]) {
+export async function archive(files, progress=()=>{}, relativePaths=[], password='') {
  if(!files.length)throw Error('파일을 먼저 선택해 주세요.');
  if(files.length>10000)throw Error('한 번에 파일 10,000개까지 선택할 수 있습니다.');
- const total=files.reduce((n,f)=>n+f.size,0);if(total>MAX_BYTES)throw Error('한 번에 최대 512 MB까지 처리할 수 있습니다. 파일을 나눠 선택해 주세요.');
+ const total=files.reduce((n,f)=>n+f.size,0);if(total+(password?files.length*OVERHEAD:0)>MAX_BYTES)throw Error('한 번에 최대 512 MB까지 처리할 수 있습니다. 파일을 나눠 선택해 주세요.');
  const parts=[],central=[],paths=new Set();let offset=0,done=0,usedCompression=false;
  let canCompress=false;try {new CompressionStream('deflate-raw');canCompress=true;}catch{}
  for(let i=0;i<files.length;i++) {
@@ -30,8 +40,11 @@ export async function archive(files, progress=()=>{}, relativePaths=[]) {
   const method=canCompress&&!skip&&f.size>0?8:0;
   let data=await new Response(method?source.pipeThrough(new CompressionStream('deflate-raw')):source).blob();
   let selectedMethod=method;if(data.size>=f.size){data=f;selectedMethod=0;}else if(method)usedCompression=true;
-  const [local,cd]=entryHeaders(path,f.size,data.size,(crc^0xffffffff)>>>0,selectedMethod,offset,f.lastModified);
-  parts.push(local,data);central.push(cd);offset+=local.length+data.size;done+=f.size;
+  const stored=password?await encrypt(data,password):data;
+  const [local,cd]=password
+   ?entryHeaders(path,f.size,stored.size,0,99,offset,f.lastModified,extraField(selectedMethod),0x801)
+   :entryHeaders(path,f.size,stored.size,(crc^0xffffffff)>>>0,selectedMethod,offset,f.lastModified);
+  parts.push(local,stored);central.push(cd);offset+=local.length+stored.size;done+=f.size;
  }
  return {blob:finish(parts,central,offset,files.length),usedCompression,canCompress};
 }

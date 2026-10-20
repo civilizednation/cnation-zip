@@ -1,4 +1,5 @@
 import {cleanName,MAX_BYTES,MAX_PARTS,restore as restoreLegacy} from './zip-core.mjs';
+import {decryptor,readExtraField,MAC_BYTES} from './aes-zip.mjs';
 const MIN_VOLUME=65536;
 const SIG=new Uint8Array([0x50,0x4b,0x07,0x08]);
 const fail=()=>{throw Error('ZIP 구조가 올바르지 않거나 지원하지 않는 형식입니다.');};
@@ -44,14 +45,30 @@ export async function splitArchive(blob,name,mode,value,progress=()=>{}){
  return result;
 }
 const table=Uint32Array.from({length:256},(_,n)=>{for(let i=0;i<8;i++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0;});
-async function verifyEntry(blob,r,starts,totalLimit){const v=view(r.data),disk=v.getUint16(34,true),relative=v.getUint32(42,true),method=v.getUint16(10,true),flags=v.getUint16(8,true),compressed=v.getUint32(20,true),size=v.getUint32(24,true),signature=v.getUint32(16,true);
- if(disk>=starts.length||(flags&1)||![0,8].includes(method)||size>MAX_BYTES)throw Error('암호화·ZIP64·특수 압축 방식은 이 앱에서 합칠 수 없습니다. 분할 ZIP 지원 압축 앱을 사용해 주세요.');
- const offset=starts[disk]+relative,local=await bytes(blob,offset,30),lv=view(local);if(lv.getUint32(0,true)!==0x04034b50||lv.getUint16(8,true)!==method)fail();const start=offset+30+lv.getUint16(26,true)+lv.getUint16(28,true);if(start+compressed>totalLimit)fail();
- let stream=blob.slice(start,start+compressed).stream();if(method===8){try{stream=stream.pipeThrough(new DecompressionStream('deflate-raw'));}catch{throw Error('이 ZIP을 확인하려면 최신 Safari 또는 분할 ZIP 지원 압축 앱을 사용해 주세요.');}}
- let crc=0xffffffff,read=0;const reader=stream.getReader();try{while(true){const {value,done}=await reader.read();if(done)break;read+=value.length;if(read>size)throw Error('압축 내용의 크기가 일치하지 않습니다.');for(const b of value)crc=table[(crc^b)&255]^(crc>>>8);}}catch(e){await reader.cancel().catch(()=>{});throw Error('조각이 손상되었거나 서로 다른 묶음이 섞여 있습니다.');}finally{reader.releaseLock();}
- if(read!==size||((crc^0xffffffff)>>>0)!==signature)throw Error('조각이 손상되었거나 서로 다른 묶음이 섞여 있습니다.');return offset;
+async function verifyEntry(blob,r,starts,totalLimit,password){const v=view(r.data),disk=v.getUint16(34,true),relative=v.getUint32(42,true),stated=v.getUint16(10,true),flags=v.getUint16(8,true),compressed=v.getUint32(20,true),size=v.getUint32(24,true),signature=v.getUint32(16,true);
+ // Method 99 means WinZip AES: the real method and the salt length live in the 0x9901 extra field.
+ const aes=stated===99?readExtraField(r.data.subarray(46+v.getUint16(28,true),46+v.getUint16(28,true)+v.getUint16(30,true))):null;
+ const method=aes?aes.method:stated;
+ if(stated===99&&!aes)fail();
+ if(disk>=starts.length||((flags&1)&&!aes)||![0,8].includes(method)||size>MAX_BYTES)throw Error('ZIP64·특수 압축 방식은 이 앱에서 합칠 수 없습니다. 분할 ZIP 지원 압축 앱을 사용해 주세요.');
+ const offset=starts[disk]+relative,local=await bytes(blob,offset,30),lv=view(local);if(lv.getUint32(0,true)!==0x04034b50||lv.getUint16(8,true)!==stated)fail();const start=offset+30+lv.getUint16(26,true)+lv.getUint16(28,true);if(start+compressed>totalLimit)fail();
+ if(aes&&compressed<aes.salt+2+MAC_BYTES)fail();
+ // Without the password the contents cannot be read, so the structure is all we can check.
+ if(aes&&!password)return offset;
+ let from=start,length=compressed,cipher=null;
+ if(aes){const head=await bytes(blob,start,aes.salt+2);cipher=await decryptor(password,head.subarray(0,aes.salt),head.subarray(aes.salt));
+  from=start+aes.salt+2;length=compressed-aes.salt-2-MAC_BYTES;}
+ let stream=blob.slice(from,from+length).stream();
+ if(cipher)stream=stream.pipeThrough(new TransformStream({transform(chunk,ctl){ctl.enqueue(cipher.decrypt(chunk));}}));
+ if(method===8){try{stream=stream.pipeThrough(new DecompressionStream('deflate-raw'));}catch{throw Error('이 ZIP을 확인하려면 최신 Safari 또는 분할 ZIP 지원 압축 앱을 사용해 주세요.');}}
+ let crc=0xffffffff,read=0;const reader=stream.getReader();try{while(true){const {value,done}=await reader.read();if(done)break;read+=value.length;if(read>size)throw Error('압축 내용의 크기가 일치하지 않습니다.');for(const b of value)crc=table[(crc^b)&255]^(crc>>>8);}}catch(e){await reader.cancel().catch(()=>{});throw Error(aes?'암호가 맞지 않거나 조각이 손상되었습니다.':'조각이 손상되었거나 서로 다른 묶음이 섞여 있습니다.');}finally{reader.releaseLock();}
+ if(read!==size)throw Error(aes?'암호가 맞지 않거나 조각이 손상되었습니다.':'조각이 손상되었거나 서로 다른 묶음이 섞여 있습니다.');
+ // AE-2 stores a CRC of 0 and authenticates the ciphertext instead.
+ if(aes){const mac=cipher.mac(),tail=await bytes(blob,from+length,MAC_BYTES);if(mac.some((b,i)=>b!==tail[i]))throw Error('암호가 맞지 않거나 조각이 손상되었습니다.');}
+ else if(((crc^0xffffffff)>>>0)!==signature)throw Error('조각이 손상되었거나 서로 다른 묶음이 섞여 있습니다.');
+ return offset;
 }
-export async function restore(files,progress=()=>{}){
+export async function restore(files,progress=()=>{},password=''){
  // Keep the first release's custom ZIPs readable for users who saved them.
  if(files.length&&files.every(f=>/_\d+\.zip$/i.test(f.name)))return restoreLegacy(files,progress);
  if(files.length<2||files.length>MAX_PARTS)throw Error('.z01부터 마지막 .zip까지 모든 조각을 선택해 주세요.');
@@ -62,8 +79,9 @@ export async function restore(files,progress=()=>{}){
  const full=new Blob(ordered.map(x=>x.file));const end=await bytes(full,full.size-22,22),ev=view(end);if(ev.getUint32(0,true)!==0x06054b50||ev.getUint16(20,true)!==0)throw Error('주석이 없고 ZIP64를 사용하지 않은 분할 ZIP만 이 앱에서 합칠 수 있습니다.');
  if(ev.getUint16(4,true)!==files.length-1)throw Error('ZIP에 기록된 조각 개수와 선택한 파일 수가 다릅니다.');const cdDisk=ev.getUint16(6,true);if(cdDisk>=starts.length)fail();const cdStart=starts[cdDisk]+ev.getUint32(16,true),cdSize=ev.getUint32(12,true),count=ev.getUint16(10,true);if(cdStart+cdSize!==full.size-22)fail();
  const records=await directory(full,cdStart,cdSize,count);const first=await bytes(full,0,4);const prefix=view(first).getUint32(0,true)===0x08074b50?4:0;
+ const encrypted=records.some(r=>view(r.data).getUint16(10,true)===99);
  let uncompressed=0;for(const r of records){uncompressed+=view(r.data).getUint32(24,true);if(uncompressed>MAX_BYTES)throw Error('압축 해제 크기가 512 MB를 넘습니다.');}
- for(let i=0;i<records.length;i++){const localOffset=await verifyEntry(full,records[i],starts,cdStart);const v=view(records[i].data);if(localOffset<prefix)fail();v.setUint16(34,0,true);v.setUint32(42,localOffset-prefix,true);progress({value:Math.round((i+1)/records.length*100),text:`파일 무결성 확인 중 · ${i+1}/${records.length}개`});}
+ for(let i=0;i<records.length;i++){const localOffset=await verifyEntry(full,records[i],starts,cdStart,password);const v=view(records[i].data);if(localOffset<prefix)fail();v.setUint16(34,0,true);v.setUint32(42,localOffset-prefix,true);progress({value:Math.round((i+1)/records.length*100),text:`파일 무결성 확인 중 · ${i+1}/${records.length}개`});}
  ev.setUint16(4,0,true);ev.setUint16(6,0,true);ev.setUint16(8,count,true);ev.setUint32(16,cdStart-prefix,true);
- return [{name:cleanName(base)+'.zip',blob:new Blob([full.slice(prefix,cdStart),...records.map(r=>r.data),end],{type:'application/zip'}),ordinary:true}];
+ return [{name:cleanName(base)+'.zip',blob:new Blob([full.slice(prefix,cdStart),...records.map(r=>r.data),end],{type:'application/zip'}),ordinary:true,encrypted}];
 }
