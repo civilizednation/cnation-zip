@@ -13,7 +13,10 @@ async function directory(blob,start,size,count){
 }
 function diskAt(starts,position){let lo=0,hi=starts.length-1;while(lo<hi){const m=Math.ceil((lo+hi)/2);if(starts[m]<=position)lo=m;else hi=m-1;}return lo;}
 export async function splitArchive(blob,name,mode,value,progress=()=>{}){
- name=cleanName(name);if(!Number.isFinite(value)||value<=0||!['size','count'].includes(mode))throw Error('올바른 용량 또는 개수를 입력해 주세요.');
+ name=cleanName(name);if(!['size','count','none'].includes(mode))throw Error('분할 방식을 확인해 주세요.');
+ // 'none' keeps the archive whole: one ordinary .zip, no spanning signature, no disk numbers.
+ if(mode==='none'){if(blob.size>MAX_BYTES+10000000)throw Error('ZIP 크기가 처리 한도를 넘습니다.');return [{name:name+'.zip',blob,ordinary:true}];}
+ if(!Number.isFinite(value)||value<=0)throw Error('올바른 용량 또는 개수를 입력해 주세요.');
  if(mode==='size'&&(value<0.07||value>512))throw Error('표준 ZIP의 분할 용량은 0.07~512 MB로 입력해 주세요.');
  if(mode==='count'&&(!Number.isInteger(value)||value>MAX_PARTS))throw Error('분할 개수는 1~200개여야 합니다.');
  if(blob.size>MAX_BYTES+10000000)throw Error('ZIP 크기가 처리 한도를 넘습니다.');
