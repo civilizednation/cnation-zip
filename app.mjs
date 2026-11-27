@@ -16,7 +16,7 @@ function clearResults(){urls.forEach(URL.revokeObjectURL);urls=[];results=[];$('
 function setAction(next){if(busy||sharing)return;action=next;files=[];clearResults();message('');renderFiles();const isSplit=action==='split';
  $('splitTab').classList.toggle('active',isSplit);$('restoreTab').classList.toggle('active',!isSplit);$('splitTab').setAttribute('aria-pressed',isSplit);$('restoreTab').setAttribute('aria-pressed',!isSplit);
  $('splitSettings').hidden=!isSplit;$('restoreSettings').hidden=isSplit;$('pickFolder').hidden=!isSplit;$('folderHint').hidden=!isSplit;
- $('filesTitle').textContent=isSplit?'파일 선택':'분할 ZIP 선택';$('settingsTitle').textContent=isSplit?'나누는 방법':'원본 ZIP 복원';$('pickTitle').textContent=isSplit?'어떤 파일을 나눌까요?':'나눈 ZIP을 모두 골라 주세요';$('pickHelp').textContent=isSplit?'문서, 사진, 동영상, ZIP까지 파일 종류에 관계없이 선택하세요.':'같은 묶음의 .z01, .z02 … 마지막 .zip을 함께 선택하세요.';$('runLabel').textContent=isSplit?'ZIP으로 나누기':'원본 ZIP으로 합치기';
+ $('filesTitle').textContent=isSplit?'파일 선택':'분할 ZIP 선택';$('settingsTitle').textContent=isSplit?'나누는 방법':'원본 ZIP 복원';$('pickTitle').textContent=isSplit?'어떤 파일을 나눌까요?':'나눈 ZIP을 모두 골라 주세요';$('pickHelp').textContent=isSplit?'문서, 사진, 동영상, ZIP까지 파일 종류에 관계없이 선택하세요.':'같은 묶음의 .z01, .z02 … 마지막 .zip을 함께 선택하세요.';$('runLabel').textContent=isSplit?'ZIP으로 압축하기':'원본 ZIP으로 합치기';
 }
 $('splitTab').onclick=()=>setAction('split');$('restoreTab').onclick=()=>setAction('restore');
 function setMode(next){if(mode==='size')lastSize=Number($('splitValue').value)||10;else if(mode==='count')lastCount=Number($('splitValue').value)||2;
