@@ -23,6 +23,11 @@ await check('headers',many.blob,'size',.07);
 const small=(await archive([new File([randomBytes(300000)],'a.bin')])).blob;
 for(const [tag,mode,value] of [['floored','count',5],['capped','size',0.131072]]){const volumes=await check(tag,small,mode,value);
  assert.ok(volumes.slice(0,-1).every(f=>f.size%65536!==0),tag+': Info-ZIP zip 3.0 rejoins volumes sized an exact multiple of 64 KB incorrectly');}
+// 'none' leaves the archive whole whatever its size, and ignores the amount field.
+for(const value of [0,1,10,NaN]){const whole=await splitArchive(original.blob,'통째로','none',value);
+ assert.equal(whole.length,1);assert.equal(whole[0].name,'통째로.zip');assert.equal(whole[0].ordinary,true);
+ assert.equal(whole[0].blob,original.blob,'none must hand back the archive untouched');}
+await assert.rejects(()=>splitArchive(original.blob,'통째로','뭔가다른값',1),/분할 방식/);
 const tiny=await archive([new File(['abc'],'small.txt')]);await assert.rejects(()=>splitArchive(tiny.blob,'small','count',3),/작아/);
 assert.equal((await splitArchive(tiny.blob,'single','count',1))[0].name,'single.zip');
-console.log('PASS: standard naming, exact count, 10 MB cap, byte-exact restore, mixed STORE/DEFLATE, nested Korean paths, corruption/missing/duplicate rejection, central directory across volumes, small-file count limits, no 64 KB-aligned volumes.');
+console.log('PASS: standard naming, exact count, 10 MB cap, byte-exact restore, mixed STORE/DEFLATE, nested Korean paths, corruption/missing/duplicate rejection, central directory across volumes, small-file count limits, no 64 KB-aligned volumes, undivided output.');
